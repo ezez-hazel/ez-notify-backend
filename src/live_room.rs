@@ -3,6 +3,8 @@
 //! 对应 Python reference 中的 `live_room.py`
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -18,7 +20,7 @@ use crate::service::{NotificationRequest, send_notification};
 /// 直播间共享上下文，供各个消息处理器访问与修改
 #[derive(Clone)]
 pub struct LiveRoomContext {
-    pub uid: i64,
+    pub uid: Arc<AtomicI64>,
     pub room_id: Arc<AtomicI64>,
     pub title: Arc<RwLock<String>>,
     pub user_name: Arc<RwLock<String>>,
@@ -32,7 +34,7 @@ pub struct LiveRoomContext {
 impl LiveRoomContext {
     pub fn new(uid: i64, room_id: i64) -> Self {
         Self {
-            uid,
+            uid: Arc::new(AtomicI64::new(uid)),
             room_id: Arc::new(AtomicI64::new(room_id)),
             title: Arc::new(RwLock::new(String::new())),
             user_name: Arc::new(RwLock::new(String::new())),
@@ -72,25 +74,23 @@ impl LiveRoomContext {
     pub fn get_room_id(&self) -> i64 {
         self.room_id.load(Ordering::Relaxed)
     }
+
+    pub fn get_uid(&self) -> i64 {
+        self.uid.load(Ordering::Relaxed)
+    }
 }
 
 /// 消息处理器类型
-pub type RoomHandler = Arc<dyn Fn(&LiveRoomContext, &serde_json::Value) + Send + Sync>;
+pub type RoomHandler = Arc<
+    dyn Fn(Arc<LiveRoomContext>, serde_json::Value) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// 直播间
 pub struct LiveRoom {
-    pub uid: i64,
-    pub user_name: String,
-    pub face: String,
-    pub room_id: i64,
-    pub is_live: bool,
-    pub title: String,
-    pub user_cover: String,
-    pub live_time: Option<DateTime<Local>>,
-
     pub handlers: HashMap<String, RoomHandler>,
     is_live_initialized: bool,
-    live_hook_enabled: bool,
 
     message_stream: Option<LiveMessageStream>,
     pub ctx: LiveRoomContext,
@@ -103,17 +103,8 @@ impl LiveRoom {
         let handlers = Self::default_handlers();
 
         Self {
-            uid,
-            user_name: String::new(),
-            face: String::new(),
-            room_id: 0,
-            is_live: false,
-            title: String::new(),
-            user_cover: String::new(),
-            live_time: None,
             handlers,
             is_live_initialized: false,
-            live_hook_enabled: false,
             message_stream: None,
             ctx,
         }
@@ -126,17 +117,8 @@ impl LiveRoom {
         let handlers = Self::default_handlers();
 
         Self {
-            uid: 0,
-            user_name: String::new(),
-            face: String::new(),
-            room_id,
-            is_live: false,
-            title: String::new(),
-            user_cover: String::new(),
-            live_time: None,
             handlers,
             is_live_initialized: false,
-            live_hook_enabled: false,
             message_stream: None,
             ctx,
         }
@@ -147,105 +129,103 @@ impl LiveRoom {
         let mut handlers: HashMap<String, RoomHandler> = HashMap::new();
         handlers.insert(
             "ROOM_CHANGE".to_string(),
-            Arc::new(Self::handle_room_change),
+            Arc::new(|ctx, payload| Box::pin(Self::handle_room_change(ctx, payload))),
         );
-        handlers.insert("LIVE".to_string(), Arc::new(Self::handle_live));
-        handlers.insert("PREPARING".to_string(), Arc::new(Self::handle_preparing));
-        handlers.insert("DANMU_MSG".to_string(), Arc::new(Self::handle_danmu_msg));
+        handlers.insert(
+            "LIVE".to_string(),
+            Arc::new(|ctx, payload| Box::pin(Self::handle_live(ctx, payload))),
+        );
+        handlers.insert(
+            "PREPARING".to_string(),
+            Arc::new(|ctx, payload| Box::pin(Self::handle_preparing(ctx, payload))),
+        );
+        handlers.insert(
+            "DANMU_MSG".to_string(),
+            Arc::new(|ctx, payload| Box::pin(Self::handle_danmu_msg(ctx, payload))),
+        );
         handlers
     }
 
     /// 启用 LIVE 事件钩子（开播通知）
     pub fn set_live_hook(&mut self, enabled: bool) {
-        self.live_hook_enabled = enabled;
         self.ctx.live_hook_enabled.store(enabled, Ordering::Relaxed);
-    }
-
-    /// 同步当前 LiveRoom 状态到 ctx
-    fn sync_to_ctx(&self) {
-        self.ctx.room_id.store(self.room_id, Ordering::Relaxed);
-        self.ctx.is_live.store(self.is_live, Ordering::Relaxed);
-        self.ctx
-            .live_hook_enabled
-            .store(self.live_hook_enabled, Ordering::Relaxed);
-        if let Ok(mut t) = self.ctx.title.write() {
-            *t = self.title.clone();
-        }
-        if let Ok(mut u) = self.ctx.user_name.write() {
-            *u = self.user_name.clone();
-        }
-        if let Ok(mut f) = self.ctx.face.write() {
-            *f = self.face.clone();
-        }
-        if let Ok(mut f) = self.ctx.user_cover.write() {
-            *f = self.user_cover.clone();
-        }
-        if let Ok(mut f) = self.ctx.live_time.write() {
-            *f = self.live_time.clone();
-        }
     }
 
     /// 初始化直播间和主播信息
     pub async fn init_info(&mut self) -> Result<()> {
         let client = reqwest::Client::new();
 
-        if self.room_id != 0 && self.uid != 0 {
+        let room_id = self.ctx.get_room_id();
+        let uid = self.ctx.get_uid();
+
+        if room_id != 0 && uid != 0 {
             let (user_info, room_info) = tokio::try_join!(
-                bili::master_info(&client, self.uid),
-                bili::room_get_info(&client, self.room_id),
+                bili::master_info(&client, uid),
+                bili::room_get_info(&client, room_id),
             )?;
             self.apply_user_info(&user_info);
             self.apply_room_info(&room_info);
-        } else if self.room_id != 0 {
-            let room_info = bili::room_get_info(&client, self.room_id).await?;
-            self.uid = room_info["uid"].as_i64().unwrap_or(0);
-            let user_info = bili::master_info(&client, self.uid).await?;
+        } else if room_id != 0 {
+            let room_info = bili::room_get_info(&client, room_id).await?;
+            let uid = room_info["uid"].as_i64().unwrap_or(0);
+            self.ctx.uid.store(uid, Ordering::Relaxed);
+            let user_info = bili::master_info(&client, uid).await?;
             self.apply_user_info(&user_info);
             self.apply_room_info(&room_info);
-        } else if self.uid != 0 {
-            let user_info = bili::master_info(&client, self.uid).await?;
-            self.room_id = user_info["room_id"].as_i64().unwrap_or(0);
-            let room_info = bili::room_get_info(&client, self.room_id).await?;
+        } else if uid != 0 {
+            let user_info = bili::master_info(&client, uid).await?;
+            let room_id = user_info["room_id"].as_i64().unwrap_or(0);
+            self.ctx.room_id.store(room_id, Ordering::Relaxed);
+            let room_info = bili::room_get_info(&client, room_id).await?;
             self.apply_user_info(&user_info);
             self.apply_room_info(&room_info);
         }
 
         self.is_live_initialized = true;
-        self.sync_to_ctx();
         Ok(())
     }
 
     fn apply_user_info(&mut self, user_info: &serde_json::Value) {
-        self.user_name = user_info["info"]["uname"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        self.face = user_info["info"]["face"].as_str().unwrap_or("").to_string();
+        if let Ok(mut user_name) = self.ctx.user_name.write() {
+            *user_name = user_info["info"]["uname"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+        }
+        if let Ok(mut face) = self.ctx.face.write() {
+            *face = user_info["info"]["face"].as_str().unwrap_or("").to_string();
+        }
     }
 
     fn apply_room_info(&mut self, room_info: &serde_json::Value) {
-        self.title = room_info["title"].as_str().unwrap_or("").to_string();
-        self.user_cover = room_info["user_cover"].as_str().unwrap_or("").to_string();
-
-        let was_live = self.is_live;
-        self.is_live = room_info["live_status"].as_i64() == Some(1);
-
-        if self.is_live {
-            if let Some(live_time_str) = room_info["live_time"].as_str() {
-                if let Ok(ndt) = NaiveDateTime::parse_from_str(live_time_str, "%Y-%m-%d %H:%M:%S") {
-                    self.live_time =
-                        Some(ndt.and_local_timezone(Local).single().unwrap_or_default());
-                }
-            }
-        } else {
-            self.live_time = None;
+        if let Ok(mut title) = self.ctx.title.write() {
+            *title = room_info["title"].as_str().unwrap_or("").to_string();
+        }
+        if let Ok(mut user_cover) = self.ctx.user_cover.write() {
+            *user_cover = room_info["user_cover"].as_str().unwrap_or("").to_string();
         }
 
-        if self.is_live && self.is_live_initialized && !was_live {
+        let is_live = room_info["live_status"].as_i64() == Some(1);
+        let was_live = self.ctx.is_live.swap(is_live, Ordering::Relaxed);
+
+        if is_live {
+            if let Some(live_time_str) = room_info["live_time"].as_str() {
+                if let Ok(ndt) = NaiveDateTime::parse_from_str(live_time_str, "%Y-%m-%d %H:%M:%S") {
+                    if let Ok(mut live_time) = self.ctx.live_time.write() {
+                        *live_time =
+                            Some(ndt.and_local_timezone(Local).single().unwrap_or_default());
+                    }
+                }
+            }
+        } else if let Ok(mut live_time) = self.ctx.live_time.write() {
+            *live_time = None;
+        }
+
+        if is_live && self.is_live_initialized && !was_live {
             info!(
                 "[{}] 直播开始（{}）",
-                self.uid,
-                self.live_time.unwrap_or_default().to_rfc3339()
+                self.ctx.get_uid(),
+                self.ctx.get_live_time().unwrap_or_default().to_rfc3339()
             );
         }
     }
@@ -253,7 +233,7 @@ impl LiveRoom {
     // ==================== 单独事件处理器函数 ====================
 
     /// LIVE 事件处理器：开播状态切换与通知发送
-    pub fn handle_live(ctx: &LiveRoomContext, payload_json: &serde_json::Value) {
+    pub async fn handle_live(ctx: Arc<LiveRoomContext>, payload_json: serde_json::Value) {
         if let Some(live_time) = payload_json.get("live_time").and_then(|v| v.as_i64()) {
             let was_live = ctx.is_live.swap(true, Ordering::Relaxed);
             if let Ok(mut ctx_live_time) = ctx.live_time.write() {
@@ -264,7 +244,7 @@ impl LiveRoom {
             }
             info!(
                 "[{}] 直播开始 ({})",
-                ctx.uid,
+                ctx.get_uid(),
                 ctx.get_live_time().unwrap().to_rfc3339()
             );
 
@@ -274,7 +254,7 @@ impl LiveRoom {
                 let user_name = ctx.get_user_name();
                 let face = ctx.get_face();
                 let room_id = ctx.get_room_id();
-                let uid = ctx.uid;
+                let uid = ctx.get_uid();
                 let notification_request = NotificationRequest {
                     id: uid.try_into().unwrap_or_default(),
                     body: Some(format!("正在直播：{title_val}")),
@@ -312,13 +292,13 @@ impl LiveRoom {
     }
 
     /// PREPARING 事件处理器：下播状态切换
-    pub fn handle_preparing(ctx: &LiveRoomContext, _payload_json: &serde_json::Value) {
+    pub async fn handle_preparing(ctx: Arc<LiveRoomContext>, _payload_json: serde_json::Value) {
         ctx.is_live.store(false, Ordering::Relaxed);
-        info!("[{}] 直播结束", ctx.uid);
+        info!("[{}] 直播结束", ctx.get_uid());
     }
 
     /// ROOM_CHANGE 事件处理器：直播间标题变更
-    pub fn handle_room_change(ctx: &LiveRoomContext, payload_json: &serde_json::Value) {
+    pub async fn handle_room_change(ctx: Arc<LiveRoomContext>, payload_json: serde_json::Value) {
         if let Some(new_title) = payload_json
             .get("data")
             .and_then(|d| d.get("title"))
@@ -327,12 +307,12 @@ impl LiveRoom {
             if let Ok(mut title) = ctx.title.write() {
                 *title = new_title.to_string();
             }
-            info!("[{}] 直播间标题更改：{new_title}", ctx.uid);
+            info!("[{}] 直播间标题更改：{new_title}", ctx.get_uid());
         }
     }
 
     /// DANMU_MSG 事件处理器：弹幕打印
-    pub fn handle_danmu_msg(ctx: &LiveRoomContext, payload_json: &serde_json::Value) {
+    pub async fn handle_danmu_msg(ctx: Arc<LiveRoomContext>, payload_json: serde_json::Value) {
         if let Some(info) = payload_json.get("info").and_then(|v| v.as_array()) {
             if info.len() > 2 {
                 let content = info.get(1).and_then(|v| v.as_str()).unwrap_or("");
@@ -348,33 +328,37 @@ impl LiveRoom {
                     .and_then(|a| a.get(0))
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
-                info!("[{}] {sender}({sender_uid}): {content}", ctx.uid);
+                info!("[{}] {sender}({sender_uid}): {content}", ctx.get_uid());
             }
         }
     }
 
     /// 初始化消息流
     pub fn init_stream(&mut self) {
-        let mut stream = LiveMessageStream::new(self.room_id);
+        let mut stream = LiveMessageStream::new(self.ctx.get_room_id());
 
-        self.sync_to_ctx();
-        let ctx = self.ctx.clone();
+        let ctx = Arc::new(self.ctx.clone());
         let handlers = self.handlers.clone();
 
-        let handler: PayloadHandler = Box::new(move |payload_json: &serde_json::Value| {
-            let cmd = payload_json
-                .get("cmd")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+        let handler: PayloadHandler = Arc::new(move |payload_json: serde_json::Value| {
+            let ctx = ctx.clone();
+            let handlers = handlers.clone();
 
-            if cmd.is_empty() {
-                return;
-            }
+            Box::pin(async move {
+                let cmd = payload_json
+                    .get("cmd")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
 
-            match handlers.get(cmd) {
-                Some(h) => h(&ctx, payload_json),
-                None => {}
-            }
+                if cmd.is_empty() {
+                    return;
+                }
+
+                match handlers.get(cmd) {
+                    Some(h) => h(ctx, payload_json).await,
+                    None => {}
+                }
+            })
         });
 
         stream.set_handler(handler);
@@ -436,13 +420,16 @@ mod tests {
                 if payload.get("cmd").and_then(|v| v.as_str()) == Some("CUSTOM_EVENT") {
                     called_clone.store(true, Ordering::Relaxed);
                 }
+                Box::pin(async {})
             }),
         );
 
         let payload = serde_json::json!({ "cmd": "CUSTOM_EVENT" });
         if let Some(cmd) = payload.get("cmd").and_then(|v| v.as_str()) {
             match room.handlers.get(cmd) {
-                Some(handler) => handler(&room.ctx, &payload),
+                Some(handler) => {
+                    futures::executor::block_on(handler(Arc::new(room.ctx.clone()), payload))
+                }
                 None => {}
             }
         }
@@ -459,7 +446,9 @@ mod tests {
         });
 
         match room.handlers.get("ROOM_CHANGE") {
-            Some(handler) => handler(&room.ctx, &payload),
+            Some(handler) => {
+                futures::executor::block_on(handler(Arc::new(room.ctx.clone()), payload))
+            }
             None => panic!("ROOM_CHANGE handler missing"),
         }
 
@@ -476,7 +465,9 @@ mod tests {
             "live_time": 1700000000
         });
         match room.handlers.get("LIVE") {
-            Some(handler) => handler(&room.ctx, &live_payload),
+            Some(handler) => {
+                futures::executor::block_on(handler(Arc::new(room.ctx.clone()), live_payload))
+            }
             None => panic!("LIVE handler missing"),
         }
         assert!(room.ctx.is_live());
@@ -485,7 +476,9 @@ mod tests {
             "cmd": "PREPARING"
         });
         match room.handlers.get("PREPARING") {
-            Some(handler) => handler(&room.ctx, &preparing_payload),
+            Some(handler) => {
+                futures::executor::block_on(handler(Arc::new(room.ctx.clone()), preparing_payload))
+            }
             None => panic!("PREPARING handler missing"),
         }
         assert!(!room.ctx.is_live());

@@ -104,10 +104,10 @@ async fn run_room(uid: i64) -> Result<()> {
     room.init_info().await?;
     info!(
         "主播: {}, 直播间标题: {}, 是否直播中: {} {}",
-        room.user_name,
-        room.title,
-        room.is_live,
-        room.live_time.unwrap_or_default().to_rfc3339()
+        room.ctx.get_user_name(),
+        room.ctx.get_title(),
+        room.ctx.is_live(),
+        room.ctx.get_live_time().unwrap_or_default().to_rfc3339()
     );
     // 移除默认的 DANMU_MSG 处理器
     room.handlers.remove("DANMU_MSG");

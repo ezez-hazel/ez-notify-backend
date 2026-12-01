@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tracing::{error};
+use tracing::error;
 use web_push_native::{Auth, WebPushBuilder, jwt_simple::algorithms::ES256KeyPair, p256};
 
 use crate::{cf, env, service::NotificationService};

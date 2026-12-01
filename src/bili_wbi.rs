@@ -89,17 +89,15 @@ pub async fn get_wbi_keys() -> Result<(String, String), reqwest::Error> {
         .get("https://api.bilibili.com/x/web-interface/nav")
         .header(USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36")
         .header("Referer", "https://www.bilibili.com/");
-    
+
     let cookie = crate::bili::COOKIES.read().await.output();
     if !cookie.is_empty() {
         req = req.header("Cookie", cookie);
     }
 
-    let ResWbi { data: Data { wbi_img } } = req
-        .send()
-        .await?
-        .json::<ResWbi>()
-        .await?;
+    let ResWbi {
+        data: Data { wbi_img },
+    } = req.send().await?.json::<ResWbi>().await?;
     Ok((
         take_filename(wbi_img.img_url).unwrap(),
         take_filename(wbi_img.sub_url).unwrap(),

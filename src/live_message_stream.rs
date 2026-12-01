@@ -3,13 +3,13 @@
 //! 对应 Python reference 中的 `live_message_stream.py`
 //! 使用 fastwebsockets 作为 WebSocket 客户端
 
+use std::future::Future;
 use std::io::Read;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use fastwebsockets::{FragmentCollector, Frame, OpCode};
 use hyper::Request;
 use hyper::body::Bytes;
@@ -30,7 +30,8 @@ const HEADER_SIZE: usize = 16;
 const HEARTBEAT_INTERVAL: u64 = 30;
 
 /// 消息处理回调类型
-pub type PayloadHandler = Box<dyn Fn(&serde_json::Value) + Send + Sync>;
+pub type PayloadHandler =
+    Arc<dyn Fn(serde_json::Value) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Bilibili 直播 WebSocket 消息流
 pub struct LiveMessageStream {
@@ -144,8 +145,7 @@ impl LiveMessageStream {
     }
 
     /// 解析协议数据包（递归处理 zlib/brotli 压缩嵌套子包）
-    fn parse_packets(data: &[u8], handler: &Option<PayloadHandler>) -> Vec<serde_json::Value> {
-        let mut records = Vec::new();
+    async fn parse_packets(data: Vec<u8>, handler: Option<PayloadHandler>) {
         let mut offset = 0;
 
         while offset + HEADER_SIZE <= data.len() {
@@ -154,8 +154,6 @@ impl LiveMessageStream {
             let header_length =
                 u16::from_be_bytes(data[offset + 4..offset + 6].try_into().unwrap()) as usize;
             let version = u16::from_be_bytes(data[offset + 6..offset + 8].try_into().unwrap());
-            let operation = u32::from_be_bytes(data[offset + 8..offset + 12].try_into().unwrap());
-            let sequence = u32::from_be_bytes(data[offset + 12..offset + 16].try_into().unwrap());
 
             if packet_length < header_length
                 || header_length < HEADER_SIZE
@@ -166,27 +164,15 @@ impl LiveMessageStream {
 
             let payload = &data[offset + header_length..offset + packet_length];
 
-            let mut record = serde_json::json!({
-                "packet_length": packet_length,
-                "header_length": header_length,
-                "version": version,
-                "operation": operation,
-                "sequence": sequence,
-            });
-
             // 尝试解码 payload
             if let Ok(text) = std::str::from_utf8(payload) {
                 if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(text) {
                     // 调用 handler
-                    if let Some(h) = handler {
-                        h(&json_val);
+                    if let Some(h) = &handler {
+                        let task = h(json_val.clone());
+                        drop(tokio::spawn(task));
                     }
-                    record["payload_json"] = json_val;
-                } else {
-                    record["payload_text"] = serde_json::json!(text);
                 }
-            } else {
-                record["payload_base64"] = serde_json::json!(BASE64.encode(payload));
             }
 
             // 处理压缩子包
@@ -197,16 +183,9 @@ impl LiveMessageStream {
                     let mut decompressed = Vec::new();
                     match decoder.read_to_end(&mut decompressed) {
                         Ok(_) => {
-                            let children = Self::parse_packets(&decompressed, handler);
-                            record["children"] = serde_json::json!(children);
-                            // 移除 payload_base64
-                            if let Some(obj) = record.as_object_mut() {
-                                obj.remove("payload_base64");
-                            }
+                            Box::pin(Self::parse_packets(decompressed, handler.clone())).await;
                         }
-                        Err(e) => {
-                            record["decompression_error"] = serde_json::json!(format!("zlib: {e}"));
-                        }
+                        Err(e) => debug!("zlib 解压失败: {e}"),
                     }
                 }
                 3 => {
@@ -215,26 +194,16 @@ impl LiveMessageStream {
                     let mut reader = brotli::Decompressor::new(payload, 4096);
                     match reader.read_to_end(&mut decompressed) {
                         Ok(_) => {
-                            let children = Self::parse_packets(&decompressed, handler);
-                            record["children"] = serde_json::json!(children);
-                            if let Some(obj) = record.as_object_mut() {
-                                obj.remove("payload_base64");
-                            }
+                            Box::pin(Self::parse_packets(decompressed, handler.clone())).await;
                         }
-                        Err(e) => {
-                            record["decompression_error"] =
-                                serde_json::json!(format!("brotli: {e}"));
-                        }
+                        Err(e) => debug!("brotli 解压失败: {e}"),
                     }
                 }
                 _ => {}
             }
 
-            records.push(record);
             offset += packet_length;
         }
-
-        records
     }
 
     /// TCP 延迟探测
@@ -409,8 +378,10 @@ impl LiveMessageStream {
                         OpCode::Binary | OpCode::Text => {
                             waiting_for_pong.store(false, Ordering::Relaxed);
                             let data = frame.payload.to_vec();
-                            let records = Self::parse_packets(&data, &self.handler);
-                            debug!("收到 {} 条记录", records.len());
+                            let handler = self.handler.clone();
+                            drop(tokio::spawn(async move {
+                                Self::parse_packets(data, handler).await;
+                            }));
                         }
                         OpCode::Close => {
                             info!("WebSocket 连接关闭");
